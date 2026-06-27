@@ -1,16 +1,19 @@
 /**
  * YouTube Transcript Cleaner
  *
- * Shows a floating button while a transcript panel is open on a YouTube video
- * page. Clicking it extracts the visible transcript, strips timestamps, joins
- * the broken per-line fragments into readable sentence-based paragraphs, and
- * copies the result to the clipboard.
+ * Shows a floating button on YouTube video (/watch) pages. Clicking it extracts
+ * the open transcript, strips timestamps, joins the broken per-line fragments
+ * into readable sentence-based paragraphs, and copies the result to the
+ * clipboard.
  *
- * Extraction is intentionally class-name independent: YouTube (and some
- * extensions) render the transcript with varying markup, so instead of relying
- * on specific element names we locate the on-screen timestamp "chips"
- * (e.g. "0:11", "1:02:03") outside the video player, group them into the
- * densest cluster (= the transcript list), and read each line's text.
+ * Robustness notes:
+ * - The button is always shown on /watch pages, so it never depends on
+ *   correctly detecting the transcript panel's markup.
+ * - Extraction tries several strategies (native segments, parsing the
+ *   transcript panel's text, and a generic timestamp-cluster scan) and pierces
+ *   shadow DOM, because the transcript can be rendered with varying markup.
+ * - If nothing is found, the button reports what it saw so the problem can be
+ *   diagnosed without using the dev console.
  */
 
 (function () {
@@ -19,38 +22,109 @@
   const BTN_ID = "ytcc-copy-btn";
   const DEFAULT_LABEL = "📋 Copy transcript";
 
-  // Matches a standalone timestamp chip like "0:11", "12:34", or "1:02:03".
   const TIMESTAMP_ONLY = /^\s*\d{1,2}:\d{2}(?::\d{2})?\s*$/;
-  // Strips a leading timestamp from a line of text.
   const LEADING_TIMESTAMP = /^\s*\d{1,2}:\d{2}(?::\d{2})?\s*/;
 
-  // ---- Transcript detection / extraction ------------------------------------
+  const TRANSCRIPT_PANEL_SEL =
+    'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-searchable-transcript"]';
 
-  // Collect the timestamp "chips" that belong to a transcript (not the video
-  // player scrubber, tooltips, or chapter markers).
-  function getTimestampChips() {
-    const chips = [];
-    const all = document.querySelectorAll("div, span, yt-formatted-string, a, p");
-    for (const el of all) {
-      if (el.children.length !== 0) continue; // leaf nodes only
-      if (!TIMESTAMP_ONLY.test(el.textContent || "")) continue;
-      if (el.closest(".html5-video-player")) continue; // player scrubber/time
-      if (el.closest(".ytp-tooltip")) continue; // hover tooltip
-      if (
-        el.closest(
-          "#chapters, ytd-macro-markers-list-renderer, ytd-chapter-renderer, ytd-macro-markers-list-item-renderer"
-        )
-      ) {
-        continue; // chapter list
+  // Containers whose timestamps are NOT transcript lines.
+  const EXCLUDE_SEL = [
+    ".html5-video-player",
+    ".ytp-tooltip",
+    "#chapters",
+    "ytd-macro-markers-list-renderer",
+    "ytd-chapter-renderer",
+    "ytd-thumbnail",
+    "ytd-thumbnail-overlay-time-status-renderer",
+    "ytd-compact-video-renderer",
+    "ytd-rich-item-renderer",
+    "ytd-video-renderer",
+    "ytd-reel-item-renderer",
+    "ytd-playlist-panel-video-renderer",
+  ].join(", ");
+
+  // ---- DOM helpers (shadow-DOM aware) ---------------------------------------
+
+  // Query all elements matching `selector`, descending through shadow roots.
+  function deepQueryAll(selector) {
+    const results = [];
+    const roots = [document];
+    const seenRoots = new Set();
+    while (roots.length) {
+      const root = roots.shift();
+      if (seenRoots.has(root)) continue;
+      seenRoots.add(root);
+      let all;
+      try {
+        all = root.querySelectorAll("*");
+      } catch (e) {
+        continue;
       }
-      chips.push(el);
+      for (const el of all) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+      let matches;
+      try {
+        matches = root.querySelectorAll(selector);
+      } catch (e) {
+        matches = [];
+      }
+      for (const el of matches) results.push(el);
     }
-    return chips;
+    return results;
   }
 
-  // For a timestamp chip, find the segment "row": the largest ancestor that
-  // still contains exactly this one timestamp chip. That row holds the chip
-  // plus its line of text.
+  function cleanLine(text) {
+    return (text || "")
+      .replace(/\s+/g, " ")
+      .replace(LEADING_TIMESTAMP, "")
+      .trim();
+  }
+
+  // ---- Extraction strategies ------------------------------------------------
+
+  // Strategy A: classic YouTube transcript segments.
+  function fromNativeSegments() {
+    const segs = deepQueryAll("ytd-transcript-segment-renderer");
+    return segs.map((s) => cleanLine(s.textContent)).filter(Boolean);
+  }
+
+  // Parse "TS text TS text ..." blobs into the text pieces between timestamps.
+  function parseTimestampedText(raw) {
+    const t = (raw || "").replace(/\s+/g, " ").trim();
+    const re = /(\d{1,2}:\d{2}(?::\d{2})?)\s+(.*?)(?=\s\d{1,2}:\d{2}(?::\d{2})?\s|$)/g;
+    const out = [];
+    let m;
+    while ((m = re.exec(t)) !== null) {
+      const piece = (m[2] || "").trim();
+      if (piece) out.push(piece);
+    }
+    return out;
+  }
+
+  // Strategy B: read the transcript panel's text directly (markup-agnostic).
+  function fromPanelText() {
+    const panels = deepQueryAll(TRANSCRIPT_PANEL_SEL);
+    let best = [];
+    for (const p of panels) {
+      const lines = parseTimestampedText(p.textContent);
+      if (lines.length > best.length) best = lines;
+    }
+    return best;
+  }
+
+  // Strategy C: find timestamp "chips" anywhere (minus player/chapters/
+  // thumbnails), group them into the densest cluster, and read each row.
+  function timestampChips() {
+    return deepQueryAll("div, span, yt-formatted-string, a, p").filter(
+      (el) =>
+        el.children.length === 0 &&
+        TIMESTAMP_ONLY.test(el.textContent || "") &&
+        !el.closest(EXCLUDE_SEL)
+    );
+  }
+
   function rowForChip(chip, allChips) {
     let row = chip;
     while (row.parentElement && row.parentElement !== document.body) {
@@ -62,34 +136,15 @@
           if (count > 1) break;
         }
       }
-      if (count > 1) break; // going higher would merge multiple segments
+      if (count > 1) break;
       row = parent;
     }
     return row;
   }
 
-  // Returns an array of cleaned transcript line strings (timestamps removed),
-  // or [] if no transcript is found.
-  function getTranscriptLines() {
-    // Fast path: classic YouTube transcript segments, if present.
-    const native = document.querySelectorAll("ytd-transcript-segment-renderer");
-    if (native.length) {
-      return [...native]
-        .map((s) =>
-          (s.textContent || "")
-            .replace(/\s+/g, " ")
-            .replace(LEADING_TIMESTAMP, "")
-            .trim()
-        )
-        .filter(Boolean);
-    }
-
-    // Generic path: locate timestamp chips and read their rows.
-    const chips = getTimestampChips();
+  function fromTimestampClusters() {
+    const chips = timestampChips();
     if (chips.length < 3) return [];
-
-    // Group rows by their parent (the list container) and keep the largest
-    // group — that is the transcript, as opposed to any other timestamped UI.
     const groups = new Map();
     for (const chip of chips) {
       const row = rowForChip(chip, chips);
@@ -97,59 +152,49 @@
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(row);
     }
-    let bestRows = [];
+    let best = [];
     for (const rows of groups.values()) {
-      if (rows.length > bestRows.length) bestRows = rows;
+      if (rows.length > best.length) best = rows;
     }
-    if (bestRows.length < 3) return [];
-
-    // De-duplicate rows (a chip can resolve to the same row) while preserving
-    // DOM order.
+    if (best.length < 3) return [];
     const seen = new Set();
     const lines = [];
-    for (const row of bestRows) {
+    for (const row of best) {
       if (seen.has(row)) continue;
       seen.add(row);
-      const text = (row.textContent || "")
-        .replace(/\s+/g, " ")
-        .replace(LEADING_TIMESTAMP, "")
-        .trim();
+      const text = cleanLine(row.textContent);
       if (text) lines.push(text);
     }
     return lines;
   }
 
-  // Cheap check used for showing/hiding the button (no full DOM scan).
-  function transcriptPanelOpen() {
-    const panel = document.querySelector(
-      'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-searchable-transcript"]'
-    );
-    if (panel) {
-      const vis = (panel.getAttribute("visibility") || "").toUpperCase();
-      // Present and not explicitly hidden => treat as open.
-      return !vis.includes("HIDDEN") && !panel.hasAttribute("hidden");
-    }
-    // Fallback signals.
-    if (document.querySelector("ytd-transcript-segment-renderer")) return true;
-    return false;
+  function getTranscriptLines() {
+    let lines = fromNativeSegments();
+    if (lines.length >= 3) return lines;
+    lines = fromPanelText();
+    if (lines.length >= 3) return lines;
+    return fromTimestampClusters();
+  }
+
+  // Counts used to explain a failure to the user (no console needed).
+  function diagnostics() {
+    return {
+      panels: deepQueryAll(TRANSCRIPT_PANEL_SEL).length,
+      native: deepQueryAll("ytd-transcript-segment-renderer").length,
+      chips: timestampChips().length,
+    };
   }
 
   // ---- Cleaning -------------------------------------------------------------
 
-  // Join broken transcript lines into continuous text, then group into
-  // sentence-based paragraphs.
   function cleanTranscript(lines, sentencesPerParagraph = 4) {
     const joined = lines.join(" ").replace(/\s+/g, " ").trim();
     if (!joined) return "";
-
-    // Split into sentences at . ! ? (optionally followed by a closing
-    // quote/bracket) when followed by whitespace + a likely sentence start.
     const sentences = joined
       .replace(/([.!?]+["'”’)\]]?)\s+(?=[A-Z0-9"'“‘(\[])/g, "$1\n")
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
-
     const paragraphs = [];
     for (let i = 0; i < sentences.length; i += sentencesPerParagraph) {
       paragraphs.push(sentences.slice(i, i + sentencesPerParagraph).join(" "));
@@ -181,29 +226,36 @@
     }
   }
 
-  // ---- Button ---------------------------------------------------------------
+  // ---- Button + toast -------------------------------------------------------
 
   let flashTimer = null;
 
-  function flash(button, message, isError) {
+  function flash(button, message, isError, ms = 2500) {
     button.textContent = message;
     button.classList.toggle("ytcc-error", !!isError);
     if (flashTimer) clearTimeout(flashTimer);
     flashTimer = setTimeout(() => {
       button.textContent = DEFAULT_LABEL;
       button.classList.remove("ytcc-error");
-    }, 2000);
+    }, ms);
   }
 
   async function onClick(button) {
     const lines = getTranscriptLines();
     if (!lines.length) {
-      flash(button, "No transcript found", true);
+      const d = diagnostics();
+      // Surface what we saw so the issue is diagnosable without the console.
+      flash(
+        button,
+        `No transcript (panels:${d.panels} native:${d.native} chips:${d.chips})`,
+        true,
+        6000
+      );
       return;
     }
     const cleaned = cleanTranscript(lines);
     const ok = await copyToClipboard(cleaned);
-    flash(button, ok ? "✓ Copied!" : "Copy failed", !ok);
+    flash(button, ok ? `✓ Copied ${lines.length} lines` : "Copy failed", !ok);
   }
 
   function ensureButton() {
@@ -219,12 +271,14 @@
     return button;
   }
 
+  // Always show on watch pages; never gate on transcript-panel detection.
   function updateButtonVisibility() {
     const button = ensureButton();
-    button.classList.toggle("ytcc-hidden", !transcriptPanelOpen());
+    const onWatch = location.pathname === "/watch";
+    button.classList.toggle("ytcc-hidden", !onWatch);
   }
 
-  // ---- Keep the button in sync with the SPA ---------------------------------
+  // ---- Keep in sync with the SPA --------------------------------------------
 
   let debounceTimer = null;
   function scheduleUpdate() {
@@ -235,16 +289,11 @@
     }, 250);
   }
 
-  const observer = new MutationObserver(scheduleUpdate);
-  observer.observe(document.documentElement, {
+  new MutationObserver(scheduleUpdate).observe(document.documentElement, {
     childList: true,
     subtree: true,
-    attributes: true,
-    attributeFilter: ["visibility", "hidden"],
   });
-
-  // Lightweight safety-net poll, in case a mutation is missed (SPA nav, etc.).
+  window.addEventListener("yt-navigate-finish", updateButtonVisibility);
   setInterval(updateButtonVisibility, 1500);
-
   updateButtonVisibility();
 })();
