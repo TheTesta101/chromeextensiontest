@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube Transcript Cleaner",
+  "version": "1.0.0",
+  "description": "Adds a button on YouTube video pages that copies the open transcript as clean, timestamp-free paragraphs.",
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": ["clipboardWrite"],
+  "host_permissions": ["https://www.youtube.com/*"]
+}
